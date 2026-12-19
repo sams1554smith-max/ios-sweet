@@ -1,0 +1,11 @@
+name: macping
+on:
+  workflow_dispatch:
+    inputs:
+      label:
+        default: macos-latest
+jobs:
+  mac:
+    runs-on: ${{ inputs.label }}
+    steps:
+      - run: uname -a; sw_vers; xcodebuild -version
