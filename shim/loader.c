@@ -11,6 +11,10 @@
 #include "console.h"
 #include "fdt.h"
 #include "loader.h"
+#ifdef A80_STAGE3_PRELOG
+#include "ufs.h"
+#define A80_PRELOG_LBA	119435U
+#endif
 
 #define BOOT_LINE_LENGTH	608
 #define PAGE_16K		0x4000UL
@@ -74,14 +78,70 @@ static int magic_ok(const char *m)
 	return 1;
 }
 
+#ifdef A80_STAGE3_PRELOG
+static uint64_t prelog_bytes(const char *s, unsigned n)
+{
+	uint64_t v = 0;
+	for (unsigned i = 0; i < n; i++)
+		v |= (uint64_t)(uint8_t)s[i] << (8 * i);
+	return v;
+}
+
+/* freestanding: the zero-initialised evidence array makes gcc emit a memset call */
+void *memset(void *s, int c, unsigned long n)
+{
+	volatile unsigned char *p = (volatile unsigned char *)s;
+	while (n--)
+		*p++ = (unsigned char)c;
+	return s;
+}
+
+/* Persist what ABL handed us before an MMU-off jump to XNU can hang or panic. */
+static void a80_prelog(uintptr_t dtb, int has_rd, uint64_t rd0, uint64_t rd1,
+                       const struct payload *p)
+{
+	uint64_t ev[20] = {0};
+
+	ev[0] = dtb;
+	ev[1] = dtb ? (uint64_t)__builtin_bswap32(*(volatile uint32_t *)dtb) : 0;
+	ev[2] = has_rd ? 1 : 0;
+	ev[3] = rd0;
+	ev[4] = rd1;
+	if (has_rd && rd0 && rd1 > rd0 && p) {
+		ev[5] = prelog_bytes(p->magic, 8);
+		ev[6] = (uint64_t)p->version | ((uint64_t)p->nsegs << 32);
+		ev[7] = p->virt_base;
+		ev[8] = p->entry_va;
+		ev[9] = p->adt_off;
+		ev[10] = p->adt_size;
+		ev[11] = p->kernel_end;
+		ev[12] = p->phys_base;
+		ev[13] = p->mem_size;
+		ev[14] = p->phys_base + (p->kernel_end - p->virt_base);
+		ev[15] = p->phys_base + p->mem_size;
+		ev[16] = rd1 - rd0;
+		ev[17] = (rd1 > p->phys_base && rd0 < p->phys_base + p->mem_size) ? 1 : 0;
+	}
+	ev[18] = *(volatile uint32_t *)0x01d84000UL;	/* UFSHCI CAP */
+	ev[19] = 0x474f4c3353303841ULL;			/* "A80S3LOG" */
+	uint32_t detail = 0;
+	ufs_log_evidence(A80_PRELOG_LBA, ev, 20, &detail);
+	con_hex2("PRELOG", "detail=", detail, "rd=", rd0);
+}
+#endif
+
 typedef void (*xnu_entry_t)(uint64_t boot_args_pa);
 
 const char *loader_boot(uintptr_t dtb)
 {
-	uint64_t rd_start, rd_end;
-
-	if (!fdt_chosen_u64(dtb, "linux,initrd-start", &rd_start) ||
-	    !fdt_chosen_u64(dtb, "linux,initrd-end", &rd_end))
+	uint64_t rd_start = 0, rd_end = 0;
+	int has_rd = fdt_chosen_u64(dtb, "linux,initrd-start", &rd_start) &&
+	             fdt_chosen_u64(dtb, "linux,initrd-end", &rd_end);
+#ifdef A80_STAGE3_PRELOG
+	a80_prelog(dtb, has_rd, rd_start, rd_end,
+	           has_rd ? (const struct payload *)rd_start : 0);
+#endif
+	if (!has_rd)
 		return "no initrd in /chosen";
 	con_hex2("INITRD", "lo=", rd_start, "hi=", rd_end);
 
