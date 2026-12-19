@@ -1,8 +1,8 @@
 diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
-index 03defe6..482b7e2 100644
+index 03defe6..7a2a44f 100644
 --- a/bsd/dev/sweet_touch.c
 +++ b/bsd/dev/sweet_touch.c
-@@ -38,6 +38,32 @@ void sweet_touch_init(void);
+@@ -38,6 +38,37 @@ void sweet_touch_init(void);
  #define GOODIX_HEAD_LEN  8u
  #define GOODIX_POINT_LEN 8u
  
@@ -28,6 +28,11 @@ index 03defe6..482b7e2 100644
 +#define A80_IST_R_CMD        0xb00b015cu
 +#define A80_IST_MSG_INIT     0x8ead8eadu
 +#define A80_IST_MSG_REC      0x8ca0d00eu
++#define A80_IST_MSG_EXCEPT   0xe11ce900u
++#define A80_IST_MSG_MISCAL   0x3cab0000u
++#define A80_IST_MSG_CALIB    0x80000cabu
++#define A80_IST_MSG_LPM      0x193030deu
++#define A80_IST_MSG_SPECIAL  0x4170cf00u
 +#define A80_IST_INTR_BIT     0x00000800u
 +#define A80_IST_MAX_FINGERS  15u
 +#define A80_HALF_US          5u
@@ -35,16 +40,16 @@ index 03defe6..482b7e2 100644
  #define SE_STATUS       0x040u
  #define SE_MCLK         0x048u
  #define SE_FW           0x068u
-@@ -78,6 +104,8 @@ static struct {
+@@ -78,6 +109,8 @@ static struct {
  	uint32_t irq_status, irq_last, active;
  	unsigned sent, got;
  	int x[TOUCH_MAX], y[TOUCH_MAX];
 +	int sda, scl;
-+	unsigned a80_frames, a80_errors;
++	unsigned a80_frames, a80_errors, a80_other, a80_bad;
  } st;
  static int touch_sleep_chan;
  
-@@ -545,6 +573,522 @@ touch_se_init(void)
+@@ -545,6 +578,577 @@ touch_se_init(void)
  	return true;
  }
  
@@ -367,18 +372,69 @@ index 03defe6..482b7e2 100644
 +}
 +
 +/*
++ * Vendor ist40xx_irq_thread filters non-touch notifications before
++ * CHECK_INTR_STATUS.  Several of them carry bit 11 and a non-zero count
++ * nibble, so treating them as touch frames reads unrelated HIB registers
++ * as finger records and leaves phantom contacts stuck down forever.
++ */
++static bool
++a80_msg_other(uint32_t msg)
++{
++	uint32_t cls = msg & 0xffffff00u;
++
++	if ((msg & 0xffff0000u) == A80_IST_MSG_MISCAL ||
++	    (msg & 0xf0000fffu) == A80_IST_MSG_CALIB ||
++	    msg == A80_IST_MSG_LPM) {
++		return true;
++	}
++	switch (cls) {
++	case A80_IST_MSG_EXCEPT: /* IC exception */
++	case A80_IST_MSG_SPECIAL: /* gesture / special command */
++	case 0x5e7fc300u: /* CM */
++	case 0x5e7fc500u: /* CS */
++	case 0x5e7f7100u: /* CMJIT */
++	case 0x5e7f5700u: /* slope */
++	case 0x5e7fc900u: /* CRJIT */
++	case 0x5e7fc800u: /* CRJIT2 */
++		return true;
++	}
++	return false;
++}
++
++/*
 + * Vendor report_input_data semantics: a short frame carries only changed
 + * fingers; untouched slots stay down until a release record arrives.
 + * Record word0: y[11:0] x[23:12] status[27:24] id[31:28] (id is 1-based).
 + * Status: 0 none (no change), 1 press/move, 2 release, 3 CSV (move only if
 + * the finger was already down). Matches vendor ist40xx report_input_data.
++ * Reject a whole frame if any record is malformed so a torn read cannot
++ * create contacts that the IC will never release.
 + */
 +static void
 +a80_report(const uint32_t *w, unsigned n)
 +{
 +	int x[TOUCH_MAX], y[TOUCH_MAX];
-+	uint32_t mask = st.active;
++	uint32_t mask = st.active, seen = 0;
 +	unsigned changed = 0;
++
++	for (unsigned i = 0; i < n; ++i) {
++		uint32_t w0 = w[i * 2u];
++		unsigned py = w0 & 0xfffu, px = (w0 >> 12) & 0xfffu;
++		unsigned sta = (w0 >> 24) & 0xfu, id = w0 >> 28;
++		uint32_t bit = (id >= 1u && id <= TOUCH_MAX) ? 1u << (id - 1u) : 0u;
++		bool coord = sta == 1u || sta == 3u;
++
++		if (!bit || (seen & bit) || sta > 3u ||
++		    (coord && (px > 1079u || py > 2399u))) {
++			if (st.a80_bad < 8u) {
++				printf("SWEET TOUCH: IST40xx bad report n=%u w0=%#x\n",
++				    n, w0);
++			}
++			++st.a80_bad;
++			return;
++		}
++		seen |= bit;
++	}
 +	for (unsigned i = 0; i < TOUCH_MAX; ++i) {
 +		x[i] = st.x[i];
 +		y[i] = st.y[i];
@@ -387,9 +443,6 @@ index 03defe6..482b7e2 100644
 +		uint32_t w0 = w[i * 2u];
 +		unsigned py = w0 & 0xfffu, px = (w0 >> 12) & 0xfffu;
 +		unsigned sta = (w0 >> 24) & 0xfu, id = w0 >> 28;
-+		if (id < 1u || id > TOUCH_MAX) {
-+			continue;
-+		}
 +		unsigned k = id - 1u;
 +		uint32_t bit = 1u << k;
 +		if (sta == 0u) { /* TOUCH_STA_NONE: no change */
@@ -399,25 +452,19 @@ index 03defe6..482b7e2 100644
 +			if (!(mask & bit)) {
 +				continue;
 +			}
-+			if (px > 1079u || py > 2399u) {
-+				continue;
-+			}
 +			x[k] = (int)px;
 +			y[k] = (int)py;
 +			++changed;
 +			continue;
 +		}
 +		if (sta == 1u) { /* press: down or move */
-+			if (px > 1079u || py > 2399u) {
-+				continue;
-+			}
 +			mask |= bit;
 +			x[k] = (int)px;
 +			y[k] = (int)py;
 +			++changed;
 +			continue;
 +		}
-+		/* Release (2) or unexpected non-none status: lift if down. */
++		/* Release (2): lift if down. */
 +		if (mask & bit) {
 +			mask &= ~bit;
 +			++changed;
@@ -439,24 +486,37 @@ index 03defe6..482b7e2 100644
 +	if (msg == A80_IST_MSG_INIT || msg == A80_IST_MSG_REC || msg == 0 || msg == 0xffffffffu) {
 +		return 0;
 +	}
++	if (a80_msg_other(msg)) {
++		if (st.a80_other < 8u) {
++			printf("SWEET TOUCH: IST40xx non-touch msg=%#x\n", msg);
++		}
++		++st.a80_other;
++		return 0;
++	}
 +	if ((msg & A80_IST_INTR_BIT) != A80_IST_INTR_BIT) {
-+		if (st.a80_frames < 8u) {
++		if (st.a80_other < 8u) {
 +			printf("SWEET TOUCH: IST40xx msg=%#x not touch\n", msg);
 +		}
++		++st.a80_other;
 +		return 0;
 +	}
 +	unsigned n = (msg >> 12) & 0xfu;
-+	++st.a80_frames;
-+	if (n == 0) {
++	if (n == 0u) {
 +		if (st.a80_frames <= 8u) {
-+			printf("SWEET TOUCH: IST40xx msg=%#x count 0 hover=%u\n", msg, (msg >> 2) & 1u);
++			printf("SWEET TOUCH: IST40xx msg=%#x count 0 hover=%u\n",
++			    msg, (msg >> 2) & 1u);
 +		}
 +		return 0;
 +	}
-+	if (n > A80_IST_MAX_FINGERS) {
-+		return EIO;
++	if (n > TOUCH_MAX) {
++		if (st.a80_other < 8u) {
++			printf("SWEET TOUCH: IST40xx msg=%#x bad count=%u\n", msg, n);
++		}
++		++st.a80_other;
++		return 0;
 +	}
-+	uint32_t w[A80_IST_MAX_FINGERS * 2u];
++	++st.a80_frames;
++	uint32_t w[TOUCH_MAX * 2u];
 +	err = ist_burst(A80_IST_R_COORD, w, n * 2u);
 +	if (err) {
 +		return err;
@@ -567,7 +627,7 @@ index 03defe6..482b7e2 100644
  static void
  touch_thread(void *arg, wait_result_t result)
  {
-@@ -566,7 +1110,14 @@ touch_thread(void *arg, wait_result_t result)
+@@ -566,7 +1170,14 @@ touch_thread(void *arg, wait_result_t result)
  		printf("SWEET TOUCH: MMIO mapping failed\n");
  		goto out;
  	}
