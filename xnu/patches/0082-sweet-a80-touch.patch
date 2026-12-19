@@ -1,8 +1,8 @@
 diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
-index 03defe6..64fd77e 100644
+index 03defe6..482b7e2 100644
 --- a/bsd/dev/sweet_touch.c
 +++ b/bsd/dev/sweet_touch.c
-@@ -38,6 +38,31 @@ void sweet_touch_init(void);
+@@ -38,6 +38,32 @@ void sweet_touch_init(void);
  #define GOODIX_HEAD_LEN  8u
  #define GOODIX_POINT_LEN 8u
  
@@ -29,12 +29,13 @@ index 03defe6..64fd77e 100644
 +#define A80_IST_MSG_INIT     0x8ead8eadu
 +#define A80_IST_MSG_REC      0x8ca0d00eu
 +#define A80_IST_INTR_BIT     0x00000800u
++#define A80_IST_MAX_FINGERS  15u
 +#define A80_HALF_US          5u
 +
  #define SE_STATUS       0x040u
  #define SE_MCLK         0x048u
  #define SE_FW           0x068u
-@@ -78,6 +103,8 @@ static struct {
+@@ -78,6 +104,8 @@ static struct {
  	uint32_t irq_status, irq_last, active;
  	unsigned sent, got;
  	int x[TOUCH_MAX], y[TOUCH_MAX];
@@ -43,7 +44,7 @@ index 03defe6..64fd77e 100644
  } st;
  static int touch_sleep_chan;
  
-@@ -545,6 +572,488 @@ touch_se_init(void)
+@@ -545,6 +573,522 @@ touch_se_init(void)
  	return true;
  }
  
@@ -83,6 +84,9 @@ index 03defe6..64fd77e 100644
 +static void
 +bb_stop(void)
 +{
++	/* Callers normally leave SCL low; force it first after recovery paths. */
++	bb_pin(st.scl, false);
++	delay(A80_HALF_US);
 +	bb_pin(st.sda, false);
 +	delay(A80_HALF_US);
 +	bb_pin(st.scl, true);
@@ -171,6 +175,7 @@ index 03defe6..64fd77e 100644
 +	}
 +	delay(A80_HALF_US);
 +	bb_pin(st.sda, !ack);
++	delay(A80_HALF_US);
 +	bb_pin(st.scl, true);
 +	if (!bb_scl_high()) {
 +		return ETIMEDOUT;
@@ -220,7 +225,7 @@ index 03defe6..64fd77e 100644
 +
 +/* IST40xx: 4-byte BE address, 4-byte BE data words. */
 +static int
-+ist_addr(u32 addr, bool rd)
++ist_addr(uint32_t addr, bool rd)
 +{
 +	int err = bb_write_byte((uint8_t)(A80_IST_ADDR << 1));
 +	for (int i = 3; i >= 0 && !err; --i) {
@@ -234,7 +239,7 @@ index 03defe6..64fd77e 100644
 +}
 +
 +static int
-+ist_write(u32 addr, u32 val)
++ist_write(uint32_t addr, uint32_t val)
 +{
 +	bb_start();
 +	int err = ist_addr(addr, false);
@@ -246,7 +251,7 @@ index 03defe6..64fd77e 100644
 +}
 +
 +static int
-+ist_read(u32 addr, u32 *val)
++ist_read(uint32_t addr, uint32_t *val)
 +{
 +	uint8_t b[4];
 +	bb_start();
@@ -256,13 +261,14 @@ index 03defe6..64fd77e 100644
 +	}
 +	bb_stop();
 +	if (!err) {
-+		*val = ((u32)b[0] << 24) | ((u32)b[1] << 16) | ((u32)b[2] << 8) | b[3];
++		*val = ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) |
++		    ((uint32_t)b[2] << 8) | b[3];
 +	}
 +	return err;
 +}
 +
 +static int
-+ist_burst(u32 addr, u32 *buf, unsigned words)
++ist_burst(uint32_t addr, uint32_t *buf, unsigned words)
 +{
 +	uint8_t b[4];
 +	bb_start();
@@ -272,7 +278,8 @@ index 03defe6..64fd77e 100644
 +			err = bb_read_byte(&b[i], !(w + 1 == words && i == 3));
 +		}
 +		if (!err) {
-+			buf[w] = ((u32)b[0] << 24) | ((u32)b[1] << 16) | (u32)b[2] << 8 | b[3];
++			buf[w] = ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) |
++			    ((uint32_t)b[2] << 8) | b[3];
 +		}
 +	}
 +	bb_stop();
@@ -308,8 +315,8 @@ index 03defe6..64fd77e 100644
 +static int
 +a80_ist_init(void)
 +{
-+	u32 info[32];
-+	u32 chip = 0, cid = 0;
++	uint32_t info[32];
++	uint32_t cid = 0;
 +	memset(info, 0, sizeof(info));
 +	int err = ist_write(A80_IST_R_I2C_CTRL, 0x003912d8u);
 +	if (err) {
@@ -327,8 +334,14 @@ index 03defe6..64fd77e 100644
 +		err = ist_read(A80_IST_R_CHIPID, &cid);
 +	}
 +	if (!err) {
-+		printf("SWEET TOUCH: IST40xx cid=%#x id=%#x main=%#x fw=%#x test=%#x tsp=%#x scr=%#x swap=%#x\n",
-+		    cid, info[0], info[1], info[2], info[4], info[0x11], info[0x12], info[0x17]);
++		printf("SWEET TOUCH: IST40xx cid=%#x id=%#x main=%#x fw=%#x test=%#x lcd=%#x tsp=%#x scr=%#x swap=%#x\n",
++		    cid, info[0], info[1], info[2], info[4], info[0x10],
++		    info[0x11], info[0x12], info[0x17]);
++		if (cid == 0 || cid == 0xffffffffu || info[0] != cid) {
++			printf("SWEET TOUCH: IST40xx identity mismatch cid=%#x id=%#x\n",
++			    cid, info[0]);
++			err = EIO;
++		}
 +	}
 +	int rerr = ist_write(A80_IST_R_CMD, 0x00020000u);
 +	if (!err) {
@@ -346,52 +359,69 @@ index 03defe6..64fd77e 100644
 +		return err;
 +	}
 +	delay(1000);
-+	(void)ist_write(A80_IST_R_CMD, 0x00010001u); /* FW start */
-+	/* Poll for IC ready/ID. */
-+	for (unsigned i = 0; i < 50; ++i) {
-+		u32 m = 0;
-+		if (!ist_read(A80_IST_R_INTR_MSG, &m) && (m == A80_IST_MSG_INIT || m == 0)) {
-+			break;
-+		}
-+		delay(2000);
++	err = ist_write(A80_IST_R_CMD, 0x00010001u); /* FW start */
++	if (!err) {
++		delay(1000);
 +	}
-+	return 0;
++	return err;
 +}
 +
 +/*
 + * Vendor report_input_data semantics: a short frame carries only changed
 + * fingers; untouched slots stay down until a release record arrives.
 + * Record word0: y[11:0] x[23:12] status[27:24] id[31:28] (id is 1-based).
++ * Status: 0 none (no change), 1 press/move, 2 release, 3 CSV (move only if
++ * the finger was already down). Matches vendor ist40xx report_input_data.
 + */
 +static void
-+a80_report(const u32 *w, unsigned n)
++a80_report(const uint32_t *w, unsigned n)
 +{
 +	int x[TOUCH_MAX], y[TOUCH_MAX];
-+	u32 mask = st.active;
++	uint32_t mask = st.active;
 +	unsigned changed = 0;
 +	for (unsigned i = 0; i < TOUCH_MAX; ++i) {
 +		x[i] = st.x[i];
 +		y[i] = st.y[i];
 +	}
 +	for (unsigned i = 0; i < n; ++i) {
-+		u32 w0 = w[i * 2u];
++		uint32_t w0 = w[i * 2u];
 +		unsigned py = w0 & 0xfffu, px = (w0 >> 12) & 0xfffu;
 +		unsigned sta = (w0 >> 24) & 0xfu, id = w0 >> 28;
 +		if (id < 1u || id > TOUCH_MAX) {
 +			continue;
 +		}
 +		unsigned k = id - 1u;
-+		if (sta == 1u || sta == 3u) { /* press / CSV move */
++		uint32_t bit = 1u << k;
++		if (sta == 0u) { /* TOUCH_STA_NONE: no change */
++			continue;
++		}
++		if (sta == 3u) { /* CSV: move only if already down */
++			if (!(mask & bit)) {
++				continue;
++			}
 +			if (px > 1079u || py > 2399u) {
 +				continue;
 +			}
-+			mask |= 1u << k;
 +			x[k] = (int)px;
 +			y[k] = (int)py;
-+		} else { /* release (2) or unexpected */
-+			mask &= ~(1u << k);
++			++changed;
++			continue;
 +		}
-+		++changed;
++		if (sta == 1u) { /* press: down or move */
++			if (px > 1079u || py > 2399u) {
++				continue;
++			}
++			mask |= bit;
++			x[k] = (int)px;
++			y[k] = (int)py;
++			++changed;
++			continue;
++		}
++		/* Release (2) or unexpected non-none status: lift if down. */
++		if (mask & bit) {
++			mask &= ~bit;
++			++changed;
++		}
 +	}
 +	if (changed) {
 +		touch_report(mask, x, y);
@@ -401,7 +431,7 @@ index 03defe6..64fd77e 100644
 +static int
 +a80_frame(void)
 +{
-+	u32 msg = 0;
++	uint32_t msg = 0;
 +	int err = ist_read(A80_IST_R_INTR_MSG, &msg);
 +	if (err) {
 +		return err;
@@ -423,10 +453,10 @@ index 03defe6..64fd77e 100644
 +		}
 +		return 0;
 +	}
-+	if (n > TOUCH_MAX) {
++	if (n > A80_IST_MAX_FINGERS) {
 +		return EIO;
 +	}
-+	u32 w[TOUCH_MAX * 2u];
++	uint32_t w[A80_IST_MAX_FINGERS * 2u];
 +	err = ist_burst(A80_IST_R_COORD, w, n * 2u);
 +	if (err) {
 +		return err;
@@ -478,12 +508,17 @@ index 03defe6..64fd77e 100644
 +	}
 +	/* SE7 pins qup11 gpio6/gpio7; try both wire orders once. */
 +	const int pairs[2][2] = {{6, 7}, {7, 6}};
-+	u32 chip = 0;
++	uint32_t chip = 0;
 +	int ierr = ENXIO;
 +	bool up = false;
 +	for (unsigned p = 0; p < 2u && !up; ++p) {
 +		bb_bus(pairs[p][0], pairs[p][1]);
-+		ierr = ist_read(A80_IST_R_CHIPID, &chip);
++		/* Vendor power_on writes rI2C_CTRL before any 32-bit register read. */
++		int werr = ist_write(A80_IST_R_I2C_CTRL, 0x003912d8u);
++		ierr = werr;
++		if (!werr) {
++			ierr = ist_read(A80_IST_R_CHIPID, &chip);
++		}
 +		printf("SWEET TOUCH: IST40xx probe sda=%d scl=%d err=%d chip=%#x\n",
 +		    pairs[p][0], pairs[p][1], ierr, chip);
 +		up = (ierr == 0);
@@ -532,7 +567,7 @@ index 03defe6..64fd77e 100644
  static void
  touch_thread(void *arg, wait_result_t result)
  {
-@@ -566,7 +1075,14 @@ touch_thread(void *arg, wait_result_t result)
+@@ -566,7 +1110,14 @@ touch_thread(void *arg, wait_result_t result)
  		printf("SWEET TOUCH: MMIO mapping failed\n");
  		goto out;
  	}
