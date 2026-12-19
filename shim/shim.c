@@ -8,13 +8,18 @@
  */
 #include <stdint.h>
 #include "console.h"
+#include "fdt.h"
 #include "mmu.h"
 #include "loader.h"
 #include "ufs.h"
 
 #define IMEM_RESTART_REASON	0x146aa65cUL	/* qcom,msm-imem restart_reason@65c */
 #define RESTART_BOOTLOADER	0x77665500U
+#define RESTART_RECOVERY	0x77665501U
 #define PSHOLD			0x0c264000UL
+/* Boot partition slack: sda21 starts at 4K LBA 103435; 16000 blocks in is
+ * past our 401408-byte boot image and before the 64 MiB partition end. */
+#define A80_EVID_LBA		119435U
 
 #define GICD_BASE		0x17a00000UL
 #define GICR_BASE		0x17a60000UL
@@ -365,6 +370,92 @@ static uint64_t ticks_mem(void)
 	return now() - t;
 }
 
+#ifdef A80_STAGE2_DIAG
+/*
+ * Stage 2 proof on Galaxy A80: display facts from EL1 before any MMU or
+ * payload work. Reads only; no GIC/UFS/MDSS writes. Waits 30 s, resets.
+ */
+static void __attribute__((noreturn)) diag_reset(unsigned ms)
+{
+	delay_ms(ms);
+	wr32(IMEM_RESTART_REASON, RESTART_RECOVERY);
+	__asm__ volatile("dsb sy" ::: "memory");
+	smc(PSCI_SYSTEM_RESET, 0, 0, 0);
+	wr32(PSHOLD, 0);
+	for (;;)
+		__asm__ volatile("wfe");
+}
+
+static void __attribute__((noreturn)) diag_early(uint64_t dtb)
+{
+	/* First: prove our code can paint the boot framebuffer at all. */
+	stage = "diag";
+	con_clear(BLUE);
+	con_str("SHIM", "A80 STAGE2 DIAGNOSTIC OK");
+	con_str("BUILD", __DATE__ " " __TIME__);
+	con_hex("DTBPTR", dtb);
+	con_skip();
+
+	uint64_t midr = rsr("midr_el1");
+	uint64_t mpidr = rsr("mpidr_el1");
+	uint64_t pfr0 = rsr("id_aa64pfr0_el1");
+	uint64_t mmfr0 = rsr("id_aa64mmfr0_el1");
+	uint64_t sctlr = rsr("sctlr_el1");
+	uint64_t ttbr0 = rsr("ttbr0_el1");
+	uint64_t vbar = rsr("vbar_el1");
+	uint64_t cntfrq = rsr("cntfrq_el0");
+	uint32_t psci = (uint32_t)smc(PSCI_VERSION, 0, 0, 0);
+	uint32_t smccc = (uint32_t)smc(SMCCC_VERSION, 0, 0, 0);
+	uint32_t feat_on = (uint32_t)smc(PSCI_FEATURES, PSCI_CPU_ON, 0, 0);
+	uint32_t feat_rst = (uint32_t)smc(PSCI_FEATURES, PSCI_SYSTEM_RESET, 0, 0);
+	uint32_t dtb_magic = dtb ? __builtin_bswap32(rd32(dtb)) : 0;
+	uint32_t gicd = rd32(GICD_BASE);
+	uint64_t gicr_typer = rd64(GICR_BASE + GICR_TYPER);
+	uint32_t gicr_waker = rd32(GICR_BASE + GICR_WAKER);
+	uint64_t rd0 = 0, rd1 = 0;
+	int has_rd = fdt_chosen_u64(dtb, "linux,initrd-start", &rd0) &&
+	             fdt_chosen_u64(dtb, "linux,initrd-end", &rd1);
+
+	uint64_t ev[20] = {
+		dtb, dtb_magic, rsr("CurrentEL"), midr, mpidr, pfr0, mmfr0,
+		sctlr, ttbr0, vbar, cntfrq,
+		((uint64_t)psci << 32) | smccc,
+		((uint64_t)feat_on << 32) | feat_rst,
+		((uint64_t)gicd << 32) | (uint32_t)gicr_typer,
+		gicr_typer, ((uint64_t)gicr_waker << 32) | (has_rd ? 1u : 0u),
+		rd0, rd1, 1ULL, 0x53544556ULL,
+	};
+	uint32_t evdetail = 0;
+	int evrc = ufs_log_evidence(A80_EVID_LBA, ev, 20, &evdetail);
+
+	con_hex2("DTB", "magic=", dtb_magic, "cel=", (uint32_t)rsr("CurrentEL"));
+	con_hex2("EVID", "rc=", (uint32_t)evrc, "detail=", evdetail);
+	con_hex("EVID_LBA", A80_EVID_LBA);
+	con_hex("MIDR", midr);
+	con_hex("MPIDR", mpidr);
+	con_hex("PFR0", pfr0);
+	con_hex("MMFR0", mmfr0);
+	con_hex("SCTLR", sctlr);
+	con_hex("TTBR0", ttbr0);
+	con_hex("VBAR", vbar);
+	con_hex("CNTFRQ", cntfrq);
+	con_skip();
+	con_hex2("PSCI", "ver=", psci, "smccc=", smccc);
+	con_hex2("PFEAT", "cpuon=", feat_on, "reset=", feat_rst);
+	con_hex2("GICD", "ctlr=", gicd, "aff=", (uint32_t)gicr_typer);
+	con_hex2("GICR", "typer_hi=", (uint32_t)(gicr_typer >> 32), "waker=", gicr_waker);
+	if (has_rd) {
+		con_hex("INITRD0", rd0);
+		con_hex("INITRD1", rd1);
+	} else
+		con_str("INITRD", "not found in /chosen");
+	con_skip();
+	con_str("FB", "base=0x9c000000 1080x2400 st=4320");
+	con_str("NOTE", "reset to recovery in 30s");
+	diag_reset(30000);
+}
+#endif
+
 static uint32_t to_us(uint64_t ticks)
 {
 	return ticks * 10 / 192;	/* 19.2 MHz */
@@ -373,6 +464,10 @@ static uint32_t to_us(uint64_t ticks)
 void shim_main(uint64_t dtb)
 {
 	struct mmu_info mi;
+
+#ifdef A80_STAGE2_DIAG
+	diag_early(dtb);
+#endif
 
 	/* An xnu payload in the ramdisk means: boot it (MMU stays off). */
 	stage = "loader";
