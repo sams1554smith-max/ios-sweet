@@ -1,0 +1,550 @@
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 03defe6..64fd77e 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -38,6 +38,31 @@ void sweet_touch_init(void);
+ #define GOODIX_HEAD_LEN  8u
+ #define GOODIX_POINT_LEN 8u
+ 
++/*
++ * A80 (Galaxy A80, SM7150): SE7 is GSI-only (bit 0 of 0x64 set), so the
++ * sweet FIFO path cannot reach the touch IC. Bit-bang both board buses as
++ * open-drain GPIO: pcal6524 expander @0x22 on TLMM 46 (SDA) / 47 (SCL)
++ * (i2c-gpio DT node), IST40xx touch @0x50 on TLMM 6/7 (qup11 pins). Writes
++ * are limited to IC data: pcal6524 pin1 (touch power enable) and IST40xx
++ * control/start commands. No PMIC or firmware writes.
++ */
++#define A80_PCAL_ADDR        0x22u
++#define A80_PCAL_INPUT       0x00u
++#define A80_PCAL_DAT_OUT0    0x04u
++#define A80_PCAL_CONFIG0     0x0cu
++#define A80_PCAL_PIN1        0x02u
++#define A80_IST_ADDR         0x50u
++#define A80_IST_R_I2C_CTRL   0xb0000000u /* DA 0x30000000 */
++#define A80_IST_R_CHIPID     0xc0001000u /* DA 0x40001000 */
++#define A80_IST_R_INFO_BURST 0x88000000u /* DA 0 + BURST: command block */
++#define A80_IST_R_INTR_MSG   0xb00b0104u
++#define A80_IST_R_COORD      0xb80b0108u /* HIB_COORD + BURST */
++#define A80_IST_R_CMD        0xb00b015cu
++#define A80_IST_MSG_INIT     0x8ead8eadu
++#define A80_IST_MSG_REC      0x8ca0d00eu
++#define A80_IST_INTR_BIT     0x00000800u
++#define A80_HALF_US          5u
++
+ #define SE_STATUS       0x040u
+ #define SE_MCLK         0x048u
+ #define SE_FW           0x068u
+@@ -78,6 +103,8 @@ static struct {
+ 	uint32_t irq_status, irq_last, active;
+ 	unsigned sent, got;
+ 	int x[TOUCH_MAX], y[TOUCH_MAX];
++	int sda, scl;
++	unsigned a80_frames, a80_errors;
+ } st;
+ static int touch_sleep_chan;
+ 
+@@ -545,6 +572,488 @@ touch_se_init(void)
+ 	return true;
+ }
+ 
++/* ---- A80 open-drain TLMM bit-bang I2C ---- */
++
++static void
++bb_pin(int pin, bool high)
++{
++	uint32_t off = TOUCH_GPIO_CFG((unsigned)pin);
++	uint32_t io = TOUCH_GPIO_IO((unsigned)pin);
++	uint32_t cfg = touch_rd(st.gpio, off);
++	/* Latch first, then select direction: high = released (input+pull-up). */
++	touch_wr(st.gpio, io, (touch_rd(st.gpio, io) & ~2u) | (high ? 2u : 0u));
++	cfg &= ~0x3ffu;
++	cfg |= high ? 3u : 0x200u;
++	touch_wr(st.gpio, off, cfg);
++}
++
++static bool
++bb_read(int pin)
++{
++	return (touch_rd(st.gpio, TOUCH_GPIO_IO((unsigned)pin)) & 1u) != 0;
++}
++
++static bool
++bb_scl_high(void)
++{
++	for (unsigned i = 0; i < 2000; ++i) {
++		if (bb_read(st.scl)) {
++			return true;
++		}
++		delay(1);
++	}
++	return false;
++}
++
++static void
++bb_stop(void)
++{
++	bb_pin(st.sda, false);
++	delay(A80_HALF_US);
++	bb_pin(st.scl, true);
++	delay(A80_HALF_US);
++	bb_pin(st.sda, true);
++	delay(A80_HALF_US);
++}
++
++static void
++bb_start(void)
++{
++	bb_pin(st.sda, true);
++	bb_pin(st.scl, true);
++	delay(A80_HALF_US);
++	bb_pin(st.sda, false);
++	delay(A80_HALF_US);
++	bb_pin(st.scl, false);
++	delay(A80_HALF_US);
++}
++
++static void
++bb_recover(void)
++{
++	bb_pin(st.sda, true);
++	for (unsigned i = 0; i < 9 && !bb_read(st.sda); ++i) {
++		bb_pin(st.scl, false);
++		delay(A80_HALF_US);
++		bb_pin(st.scl, true);
++		delay(A80_HALF_US);
++	}
++	bb_stop();
++}
++
++static void
++bb_bus(int sda, int scl)
++{
++	st.sda = sda;
++	st.scl = scl;
++	bb_pin(scl, true);
++	bb_pin(sda, true);
++	delay(50);
++	bb_recover();
++}
++
++static int
++bb_write_byte(uint8_t b)
++{
++	for (unsigned i = 0; i < 8; ++i) {
++		bb_pin(st.sda, (b & 0x80u) != 0);
++		delay(A80_HALF_US);
++		bb_pin(st.scl, true);
++		if (!bb_scl_high()) {
++			return ETIMEDOUT;
++		}
++		delay(A80_HALF_US);
++		bb_pin(st.scl, false);
++		b <<= 1;
++	}
++	bb_pin(st.sda, true);
++	delay(A80_HALF_US);
++	bb_pin(st.scl, true);
++	if (!bb_scl_high()) {
++		return ETIMEDOUT;
++	}
++	delay(A80_HALF_US);
++	bool ack = !bb_read(st.sda);
++	bb_pin(st.scl, false);
++	delay(A80_HALF_US);
++	return ack ? 0 : ENXIO;
++}
++
++static int
++bb_read_byte(uint8_t *out, bool ack)
++{
++	uint8_t v = 0;
++	bb_pin(st.sda, true);
++	for (unsigned i = 0; i < 8; ++i) {
++		delay(A80_HALF_US);
++		bb_pin(st.scl, true);
++		if (!bb_scl_high()) {
++			return ETIMEDOUT;
++		}
++		delay(A80_HALF_US);
++		v = (uint8_t)((v << 1) | (bb_read(st.sda) ? 1u : 0u));
++		bb_pin(st.scl, false);
++	}
++	delay(A80_HALF_US);
++	bb_pin(st.sda, !ack);
++	bb_pin(st.scl, true);
++	if (!bb_scl_high()) {
++		return ETIMEDOUT;
++	}
++	delay(A80_HALF_US);
++	bb_pin(st.scl, false);
++	delay(A80_HALF_US);
++	bb_pin(st.sda, true);
++	*out = v;
++	return 0;
++}
++
++/* 8-bit register devices (pcal6524). */
++static int
++bb_write8(uint8_t addr, uint8_t reg, uint8_t val)
++{
++	bb_start();
++	int err = bb_write_byte((uint8_t)(addr << 1));
++	if (!err) {
++		err = bb_write_byte(reg);
++	}
++	if (!err) {
++		err = bb_write_byte(val);
++	}
++	bb_stop();
++	return err;
++}
++
++static int
++bb_read8(uint8_t addr, uint8_t reg, uint8_t *val)
++{
++	bb_start();
++	int err = bb_write_byte((uint8_t)(addr << 1));
++	if (!err) {
++		err = bb_write_byte(reg);
++	}
++	if (!err) {
++		bb_start();
++		err = bb_write_byte((uint8_t)((addr << 1) | 1u));
++	}
++	if (!err) {
++		err = bb_read_byte(val, false);
++	}
++	bb_stop();
++	return err;
++}
++
++/* IST40xx: 4-byte BE address, 4-byte BE data words. */
++static int
++ist_addr(u32 addr, bool rd)
++{
++	int err = bb_write_byte((uint8_t)(A80_IST_ADDR << 1));
++	for (int i = 3; i >= 0 && !err; --i) {
++		err = bb_write_byte((uint8_t)(addr >> (i * 8)));
++	}
++	if (!err && rd) {
++		bb_start();
++		err = bb_write_byte((uint8_t)((A80_IST_ADDR << 1) | 1u));
++	}
++	return err;
++}
++
++static int
++ist_write(u32 addr, u32 val)
++{
++	bb_start();
++	int err = ist_addr(addr, false);
++	for (int i = 3; i >= 0 && !err; --i) {
++		err = bb_write_byte((uint8_t)(val >> (i * 8)));
++	}
++	bb_stop();
++	return err;
++}
++
++static int
++ist_read(u32 addr, u32 *val)
++{
++	uint8_t b[4];
++	bb_start();
++	int err = ist_addr(addr, true);
++	for (unsigned i = 0; i < 4 && !err; ++i) {
++		err = bb_read_byte(&b[i], i != 3);
++	}
++	bb_stop();
++	if (!err) {
++		*val = ((u32)b[0] << 24) | ((u32)b[1] << 16) | ((u32)b[2] << 8) | b[3];
++	}
++	return err;
++}
++
++static int
++ist_burst(u32 addr, u32 *buf, unsigned words)
++{
++	uint8_t b[4];
++	bb_start();
++	int err = ist_addr(addr, true);
++	for (unsigned w = 0; w < words && !err; ++w) {
++		for (unsigned i = 0; i < 4 && !err; ++i) {
++			err = bb_read_byte(&b[i], !(w + 1 == words && i == 3));
++		}
++		if (!err) {
++			buf[w] = ((u32)b[0] << 24) | ((u32)b[1] << 16) | (u32)b[2] << 8 | b[3];
++		}
++	}
++	bb_stop();
++	return err;
++}
++
++static int
++a80_pcal_pin1(bool high)
++{
++	uint8_t dat = 0, cfg = 0;
++	int err = bb_read8(A80_PCAL_ADDR, A80_PCAL_DAT_OUT0, &dat);
++	if (err) {
++		return err;
++	}
++	uint8_t nd = high ? (uint8_t)(dat | A80_PCAL_PIN1) : (uint8_t)(dat & ~A80_PCAL_PIN1);
++	if (nd != dat) {
++		err = bb_write8(A80_PCAL_ADDR, A80_PCAL_DAT_OUT0, nd);
++		if (err) {
++			return err;
++		}
++	}
++	err = bb_read8(A80_PCAL_ADDR, A80_PCAL_CONFIG0, &cfg);
++	if (err) {
++		return err;
++	}
++	uint8_t nc = (uint8_t)(cfg & ~A80_PCAL_PIN1);
++	if (nc != cfg) {
++		err = bb_write8(A80_PCAL_ADDR, A80_PCAL_CONFIG0, nc);
++	}
++	return err;
++}
++
++static int
++a80_ist_init(void)
++{
++	u32 info[32];
++	u32 chip = 0, cid = 0;
++	memset(info, 0, sizeof(info));
++	int err = ist_write(A80_IST_R_I2C_CTRL, 0x003912d8u);
++	if (err) {
++		return err;
++	}
++	delay(2000);
++	/* Vendor get_info: hold firmware, read command block and chip ID, release. */
++	err = ist_write(A80_IST_R_CMD, 0x00020001u);
++	if (err) {
++		return err;
++	}
++	delay(20000);
++	err = ist_burst(A80_IST_R_INFO_BURST, info, 32);
++	if (!err) {
++		err = ist_read(A80_IST_R_CHIPID, &cid);
++	}
++	if (!err) {
++		printf("SWEET TOUCH: IST40xx cid=%#x id=%#x main=%#x fw=%#x test=%#x tsp=%#x scr=%#x swap=%#x\n",
++		    cid, info[0], info[1], info[2], info[4], info[0x11], info[0x12], info[0x17]);
++	}
++	int rerr = ist_write(A80_IST_R_CMD, 0x00020000u);
++	if (!err) {
++		err = rerr;
++	}
++	delay(2000);
++	return err;
++}
++
++static int
++a80_ist_start(void)
++{
++	int err = ist_write(A80_IST_R_CMD, 0x00220000u); /* mode special */
++	if (err) {
++		return err;
++	}
++	delay(1000);
++	(void)ist_write(A80_IST_R_CMD, 0x00010001u); /* FW start */
++	/* Poll for IC ready/ID. */
++	for (unsigned i = 0; i < 50; ++i) {
++		u32 m = 0;
++		if (!ist_read(A80_IST_R_INTR_MSG, &m) && (m == A80_IST_MSG_INIT || m == 0)) {
++			break;
++		}
++		delay(2000);
++	}
++	return 0;
++}
++
++/*
++ * Vendor report_input_data semantics: a short frame carries only changed
++ * fingers; untouched slots stay down until a release record arrives.
++ * Record word0: y[11:0] x[23:12] status[27:24] id[31:28] (id is 1-based).
++ */
++static void
++a80_report(const u32 *w, unsigned n)
++{
++	int x[TOUCH_MAX], y[TOUCH_MAX];
++	u32 mask = st.active;
++	unsigned changed = 0;
++	for (unsigned i = 0; i < TOUCH_MAX; ++i) {
++		x[i] = st.x[i];
++		y[i] = st.y[i];
++	}
++	for (unsigned i = 0; i < n; ++i) {
++		u32 w0 = w[i * 2u];
++		unsigned py = w0 & 0xfffu, px = (w0 >> 12) & 0xfffu;
++		unsigned sta = (w0 >> 24) & 0xfu, id = w0 >> 28;
++		if (id < 1u || id > TOUCH_MAX) {
++			continue;
++		}
++		unsigned k = id - 1u;
++		if (sta == 1u || sta == 3u) { /* press / CSV move */
++			if (px > 1079u || py > 2399u) {
++				continue;
++			}
++			mask |= 1u << k;
++			x[k] = (int)px;
++			y[k] = (int)py;
++		} else { /* release (2) or unexpected */
++			mask &= ~(1u << k);
++		}
++		++changed;
++	}
++	if (changed) {
++		touch_report(mask, x, y);
++	}
++}
++
++static int
++a80_frame(void)
++{
++	u32 msg = 0;
++	int err = ist_read(A80_IST_R_INTR_MSG, &msg);
++	if (err) {
++		return err;
++	}
++	if (msg == A80_IST_MSG_INIT || msg == A80_IST_MSG_REC || msg == 0 || msg == 0xffffffffu) {
++		return 0;
++	}
++	if ((msg & A80_IST_INTR_BIT) != A80_IST_INTR_BIT) {
++		if (st.a80_frames < 8u) {
++			printf("SWEET TOUCH: IST40xx msg=%#x not touch\n", msg);
++		}
++		return 0;
++	}
++	unsigned n = (msg >> 12) & 0xfu;
++	++st.a80_frames;
++	if (n == 0) {
++		if (st.a80_frames <= 8u) {
++			printf("SWEET TOUCH: IST40xx msg=%#x count 0 hover=%u\n", msg, (msg >> 2) & 1u);
++		}
++		return 0;
++	}
++	if (n > TOUCH_MAX) {
++		return EIO;
++	}
++	u32 w[TOUCH_MAX * 2u];
++	err = ist_burst(A80_IST_R_COORD, w, n * 2u);
++	if (err) {
++		return err;
++	}
++	if (st.a80_frames <= 64u) {
++		printf("SWEET TOUCH: IST40xx frame=%u msg=%#x n=%u w0=%#x w1=%#x\n",
++		    st.a80_frames, msg, n, w[0], w[1]);
++	}
++	a80_report(w, n);
++	return 0;
++}
++
++static void
++a80_touch(void)
++{
++	uint8_t in = 0, dat = 0, cfg = 0;
++	printf("SWEET TOUCH: A80 path: bit-bang pcal6524 + IST40xx\n");
++	/* Expander bus gpio46=SDA, gpio47=SCL (DT i2c-gpio order). */
++	bb_bus(46, 47);
++	int err = bb_read8(A80_PCAL_ADDR, A80_PCAL_INPUT, &in);
++	if (!err) {
++		err = bb_read8(A80_PCAL_ADDR, A80_PCAL_DAT_OUT0, &dat);
++	}
++	if (!err) {
++		err = bb_read8(A80_PCAL_ADDR, A80_PCAL_CONFIG0, &cfg);
++	}
++	printf("SWEET TOUCH: pcal6524@0x22 read err=%d in=%#x out=%#x cfg=%#x\n",
++	    err, in, dat, cfg);
++	if (err) {
++		printf("SWEET TOUCH: expander unreachable; touch stays off\n");
++		goto out;
++	}
++	/* Vendor reset: power gpio low 30 ms, high, then 60 ms settle. */
++	int perr = a80_pcal_pin1(false);
++	if (perr) {
++		printf("SWEET TOUCH: pcal6524 pin1 low failed %d\n", perr);
++		goto out;
++	}
++	delay(30000);
++	perr = a80_pcal_pin1(true);
++	delay(60000);
++	(void)bb_read8(A80_PCAL_ADDR, A80_PCAL_INPUT, &in);
++	(void)bb_read8(A80_PCAL_ADDR, A80_PCAL_DAT_OUT0, &dat);
++	(void)bb_read8(A80_PCAL_ADDR, A80_PCAL_CONFIG0, &cfg);
++	printf("SWEET TOUCH: pcal6524 pin1 high err=%d in=%#x out=%#x cfg=%#x\n",
++	    perr, in, dat, cfg);
++	if (perr) {
++		goto out;
++	}
++	/* SE7 pins qup11 gpio6/gpio7; try both wire orders once. */
++	const int pairs[2][2] = {{6, 7}, {7, 6}};
++	u32 chip = 0;
++	int ierr = ENXIO;
++	bool up = false;
++	for (unsigned p = 0; p < 2u && !up; ++p) {
++		bb_bus(pairs[p][0], pairs[p][1]);
++		ierr = ist_read(A80_IST_R_CHIPID, &chip);
++		printf("SWEET TOUCH: IST40xx probe sda=%d scl=%d err=%d chip=%#x\n",
++		    pairs[p][0], pairs[p][1], ierr, chip);
++		up = (ierr == 0);
++	}
++	if (!up) {
++		printf("SWEET TOUCH: IST40xx not responding\n");
++		goto out;
++	}
++	ierr = a80_ist_init();
++	printf("SWEET TOUCH: IST40xx init err=%d\n", ierr);
++	if (ierr) {
++		goto out;
++	}
++	ierr = a80_ist_start();
++	printf("SWEET TOUCH: IST40xx start err=%d sda=%d scl=%d, 1080x2400 poll=10ms\n",
++	    ierr, st.sda, st.scl);
++	if (ierr) {
++		goto out;
++	}
++	unsigned errors = 0;
++	while (!st.dead) {
++		int ferr = a80_frame();
++		if (ferr) {
++			if ((st.a80_errors++ % 100u) == 0) {
++				printf("SWEET TOUCH: IST40xx report err=%d\n", ferr);
++			}
++			if (++errors == 10u) {
++				touch_report(0, st.x, st.y);
++			}
++			if (errors == 50u) {
++				bb_recover();
++				(void)a80_ist_start();
++				errors = 0;
++			}
++		} else {
++			errors = 0;
++		}
++		touch_wait(10);
++	}
++	touch_report(0, st.x, st.y);
++out:
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
+ static void
+ touch_thread(void *arg, wait_result_t result)
+ {
+@@ -566,7 +1075,14 @@ touch_thread(void *arg, wait_result_t result)
+ 		printf("SWEET TOUCH: MMIO mapping failed\n");
+ 		goto out;
+ 	}
+-	if (!touch_clocks() || !touch_se_init()) {
++	if (!touch_clocks()) {
++		goto out;
++	}
++	if (touch_rd(st.se, 0x64) & 1u) {
++		printf("SWEET TOUCH: SE7 GSI-only (0x64=%#x): A80 path\n",
++		    touch_rd(st.se, 0x64));
++		a80_touch(); /* does not return */
++	} else if (!touch_se_init()) {
+ 		goto out;
+ 	}
+ 	printf("SWEET TOUCH: TLMM reset=%#x irq=%#x vdd90=%#x; voting L11C through RPMh\n",
